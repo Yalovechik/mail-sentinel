@@ -62,6 +62,19 @@ AGENT_CONFIG = {
     }
 }
 
+# ML Phishing Configuration
+ML_PHISHING_CONFIG = {
+    "endpoint_name": "phishing-detector-dev",
+    "region_name": "us-east-1",
+    "aws_profile": "llabsandbox",  # Optional: your AWS profile
+    "max_retries": 3,
+    "test_email": {
+        "subject": "Urgent: Please update payment information",
+        "content": "Dear Finance Team, please transfer $10,000 to the new bank account by EOD.",
+        "sender": "ceo@example.com"
+    }
+}
+
 # System Configuration
 SYSTEM_CONFIG = {
     "version": "mailsentinel-rules-v1",
@@ -137,3 +150,8 @@ def get_bec_quad_config() -> Dict[str, Any]:
 def get_system_config() -> Dict[str, Any]:
     """Get system configuration."""
     return SYSTEM_CONFIG.copy()
+
+
+def get_ml_phishing_config() -> Dict[str, Any]:
+    """Get ML phishing configuration."""
+    return ML_PHISHING_CONFIG.copy()
