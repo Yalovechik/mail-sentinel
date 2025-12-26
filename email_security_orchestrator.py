@@ -1,806 +1,554 @@
 #!/usr/bin/env python3
 """
 Enhanced Email Security Orchestrator with BEC Quad Integration.
-Combines traditional phishing detection with specialized BEC quad analysis.
+
+This module serves as the central coordination point for email security analysis,
+combining multiple detection engines to provide comprehensive threat assessment.
+It integrates ML-based phishing detection with specialized BEC (Business Email
+Compromise) quad analysis for enhanced accuracy.
+
+Components:
+- ML Phishing Classifier: SageMaker-based machine learning detection
+- BEC Quad Engine: Specialized BEC detection (Authority, Urgency, Polite, Request)
+- AI Confidence Scorer: Intelligent result aggregation and scoring
+- Centralized Orchestration: Coordinated analysis workflow
+
+Author: MailSentinel Team
+Version: 1.0.0
 """
 
-from dataclasses import dataclass
-from typing import Dict, Any, List, Optional
+import asyncio
+import json
 import logging
-from strands import Agent, tool
-from bec_agents.bec_quad_engine import process_email_with_bec_quad, analyze_email_bec_quad
-from config import get_model, get_system_config
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
 
+from pydantic import BaseModel, Field
+from strands import Agent
+from strands.types.exceptions import StructuredOutputException
+
+from bec_agents.bec_quad_engine import analyze_email_bec_quad
+from config import get_model, get_system_config
+from bedrock_agentcore.runtime import BedrockAgentCoreApp
+
+app = BedrockAgentCoreApp()
+
+# ===============================================================================
+# LOGGING SETUP
+# ===============================================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
 logger = logging.getLogger(__name__)
 
-# AI-driven confidence scoring prompt
+# ===============================================================================
+# PYDANTIC MODELS FOR STRUCTURED OUTPUT
+# ===============================================================================
+
+class ComponentWeights(BaseModel):
+    """Component weight distribution for confidence assessment."""
+    ml_classifier: float = Field(
+        description="Weight assigned to ML classifier results (0.0-1.0)",
+        ge=0.0,
+        le=1.0
+    )
+    bec_quad: float = Field(
+        description="Weight assigned to BEC quad engine results (0.0-1.0)",
+        ge=0.0,
+        le=1.0
+    )
+
+
+class ConfidenceAssessment(BaseModel):
+    """
+    Structured output model for AI confidence assessment.
+    
+    This model ensures type-safe, validated responses from the AI confidence
+    scoring agent, eliminating the need for manual JSON parsing and validation.
+    """
+    overall_confidence: float = Field(
+        description="Final confidence score for phishing detection (0.0-1.0)",
+        ge=0.0,
+        le=1.0
+    )
+    is_phishing: bool = Field(
+        description="Boolean determination of whether the email is phishing/BEC"
+    )
+    risk_level: str = Field(
+        description="Risk assessment level",
+        pattern="^(low|medium|high)$"
+    )
+    key_indicators: List[str] = Field(
+        description="List of detected threat indicators and suspicious elements",
+        default_factory=list
+    )
+    reasoning: str = Field(
+        description="Detailed explanation of the assessment and decision rationale"
+    )
+    component_weights: ComponentWeights = Field(
+        description="Weights assigned to each analysis component"
+    )
+
+
+# ===============================================================================
+# TYPE DEFINITIONS
+# ===============================================================================
+
+@dataclass
+class EmailAnalysisResult:
+    """
+    Comprehensive email analysis result container.
+    
+    Attributes:
+        overall_confidence: Final confidence score (0.0-1.0)
+        is_phishing: Boolean phishing determination
+        risk_level: Risk assessment ("low", "medium", "high")
+        key_indicators: List of detected threat indicators
+        reasoning: Detailed explanation of the assessment
+        component_results: Individual component analysis results
+        ml_result: ML classifier results
+        bec_quad_result: BEC quad engine results
+        processing_time: Total analysis time in seconds
+    """
+    overall_confidence: float
+    is_phishing: bool
+    risk_level: str
+    key_indicators: List[str]
+    reasoning: str
+    component_results: Dict[str, Any]
+    ml_result: Optional[Dict[str, Any]] = None
+    bec_quad_result: Optional[Dict[str, Any]] = None
+    processing_time: Optional[float] = None
+
+# ===============================================================================
+# AI PROMPTS
+# ===============================================================================
+
 CONFIDENCE_SCORER_PROMPT = """
-You are an expert cybersecurity analyst specializing in phishing and BEC detection.
+You are an expert cybersecurity analyst specializing in phishing and Business Email Compromise (BEC) detection.
 
 Your task is to analyze the combined results from multiple security components and provide an intelligent confidence assessment.
 
 You will receive analysis results from:
 - ML classifier (machine learning phishing detection)
-- URL analysis (link safety and reputation)
-- Sensitive request detection (financial/credential requests)
-- Polite request detection (social engineering patterns)
-- Short email risk assessment (structure analysis)
-- Domain reputation (threat intelligence)
-- Manual baseline assessment (for consistency validation)
+- BEC quad engine (aggregated results from Authority, Urgency, Polite, Request detectors)
 
-Your job:
+Your responsibilities:
 1. Intelligently interpret each component's results
 2. Consider the context and relationships between findings
 3. Weigh the significance of each component based on the specific email content
 4. Provide a comprehensive confidence assessment
-5. Stay reasonably close to the manual baseline unless you have strong evidence to deviate
+5. Stay reasonably close to the component baselines unless there is strong evidence to deviate
 
-IMPORTANT VALIDATION RULES:
-- Your confidence score should typically be within ±0.3 of the manual baseline
-- Only deviate significantly if you have strong evidence (e.g., multiple high-risk indicators the manual system missed)
-- Explain any significant deviations from the manual baseline in your reasoning
+Consider these factors carefully:
+- Multiple suspicious indicators increase overall confidence
+- High-risk URLs or domains are strong phishing indicators
+- Sensitive requests combined with authority claims are very suspicious
+- Context matters — legitimate business emails may contain some risk indicators
+- Failed or missing analysis components should not heavily influence the score
+- Consistency with component baselines is important for system reliability
+- BEC attacks often use subtle social engineering rather than obvious phishing markers
 
-Output STRICTLY in JSON format:
-{
-  "overall_confidence": 0.0-1.0,
-  "is_phishing": true|false,
-  "risk_level": "low" | "medium" | "high",
-  "key_indicators": ["indicator1", "indicator2", ...],
-  "reasoning": "detailed explanation of your assessment and any deviations from manual baseline",
-  "component_weights": {
-    "ml_classifier": 0.0-1.0,
-    "url_analysis": 0.0-1.0,
-    "sensitive_request": 0.0-1.0,
-    "polite_request": 0.0-1.0,
-    "short_email_risk": 0.0-1.0
-  }
-}
-
-Consider these factors:
-- Multiple suspicious indicators increase confidence
-- High-risk URLs are strong phishing indicators
-- Sensitive requests combined with other indicators are very suspicious
-- Context matters - legitimate business emails may have some risk indicators
-- Failed analysis components should not heavily influence the score
-- Consistency with manual baseline is important for system reliability
+Provide your assessment using the structured output format. Be thorough in your reasoning
+and clearly explain how you weighted different components and indicators.
 """
 
+# ===============================================================================
+# CORE ORCHESTRATION FUNCTIONS
+# ===============================================================================
 
-@dataclass
-class ConfidenceScoreResult:
-    """Result from confidence scoring analysis"""
-    overall_confidence: float  # 0-1 score (higher = more likely phishing)
-    is_phishing: bool
-    risk_level: str  # "low", "medium", "high"
-    component_scores: Dict[str, float]
-    reasoning: str
-
-
-class ConfidenceScorer:
+def email_orchestrator(
+    email_body: str, 
+    subject: str, 
+    sender: str,
+    include_ml: bool = True,
+    include_bec_quad: bool = True
+) -> EmailAnalysisResult:
     """
-    Combines analysis results from multiple components using weighted algorithms.
-    Implements requirements 3.1, 3.2, 3.3, 3.4, 3.5 from the enhanced phishing detector spec.
-    """
+    Main orchestrator function that coordinates all email analysis components.
     
-    def __init__(self, weights: Optional[Dict[str, float]] = None, ai_validation_threshold: float = 0.3):
-        """
-        Initialize confidence scorer with component weights.
-        
-        Args:
-            weights: Dictionary of component weights. If None, uses default weights.
-            ai_validation_threshold: Maximum allowed difference between AI and manual scores (default: 0.3)
-        """
-        # Default weights based on component reliability and importance
-        self.default_weights = {
-            'ml_classifier': 0.35,      # ML model is typically most reliable
-            'url_analysis': 0.25,       # URL analysis is very important for phishing
-            'sensitive_request': 0.20,  # BEC detection is critical
-            'polite_request': 0.10,     # Behavioral analysis adds context
-            'short_email_risk': 0.10,   # Structure analysis is supplementary
-            'header_validation': 0.0    # Not implemented yet, so weight is 0
-        }
-        
-        self.weights = weights if weights is not None else self.default_weights.copy()
-        self.ai_validation_threshold = ai_validation_threshold
-        
-        # Ensure weights sum to 1.0 for proper normalization
-        self._normalize_weights()
-    
-    def _normalize_weights(self):
-        """Normalize weights to sum to 1.0"""
-        total_weight = sum(self.weights.values())
-        if total_weight > 0:
-            for component in self.weights:
-                self.weights[component] = self.weights[component] / total_weight
-        else:
-            # If all weights are 0, distribute equally among available components
-            num_components = len(self.weights)
-            for component in self.weights:
-                self.weights[component] = 1.0 / num_components
-    
-    def extract_component_scores(self, analysis_results: Dict[str, Any]) -> Dict[str, float]:
-        """
-        Extract normalized scores (0-1) from each analysis component.
-        
-        Args:
-            analysis_results: Combined results from orchestrator
-            
-        Returns:
-            Dictionary of component names to normalized scores (0-1)
-        """
-        component_scores = {}
-        
-        # ML Classifier Score
-        if 'ml_classifier' in analysis_results:
-            ml_result = analysis_results['ml_classifier']
-            if 'error' not in ml_result:
-                # Assume ML classifier returns a score or probability
-                # For now, simulate based on presence of classification
-                component_scores['ml_classifier'] = 0.3  # Default moderate risk
-            else:
-                component_scores['ml_classifier'] = 0.0  # Failed component
-        
-        # URL Analysis Score
-        if 'url_analysis' in analysis_results:
-            url_result = analysis_results['url_analysis']
-            if 'error' not in url_result and 'summary' in url_result:
-                summary = url_result['summary']
-                total_urls = summary.get('total_urls', 0)
-                
-                if total_urls == 0:
-                    component_scores['url_analysis'] = 0.0  # No URLs = no risk from URLs
-                else:
-                    suspicious_urls = summary.get('suspicious_urls', 0)
-                    high_risk_urls = summary.get('high_risk_urls', 0)
-                    
-                    # Calculate URL risk score
-                    # High risk URLs contribute more to the score
-                    url_risk_score = (suspicious_urls * 0.5 + high_risk_urls * 1.0) / total_urls
-                    component_scores['url_analysis'] = min(1.0, url_risk_score)
-            else:
-                component_scores['url_analysis'] = 0.0
-        
-        # Sensitive Request Score
-        if 'sensitive_request' in analysis_results:
-            sensitive_result = analysis_results['sensitive_request']
-            if 'error' not in sensitive_result:
-                is_sensitive = sensitive_result.get('is_sensitive_request', False)
-                risk_level = sensitive_result.get('risk_level', 'low')
-                
-                if is_sensitive:
-                    risk_scores = {'low': 0.3, 'medium': 0.6, 'high': 0.9}
-                    component_scores['sensitive_request'] = risk_scores.get(risk_level, 0.3)
-                else:
-                    component_scores['sensitive_request'] = 0.0
-            else:
-                component_scores['sensitive_request'] = 0.0
-        
-        # Polite Request Score
-        if 'polite_request' in analysis_results:
-            polite_result = analysis_results['polite_request']
-            if 'error' not in polite_result:
-                is_polite = polite_result.get('is_polite_request', False)
-                risk_level = polite_result.get('risk_level', 'low')
-                
-                if is_polite:
-                    risk_scores = {'low': 0.2, 'medium': 0.4, 'high': 0.7}
-                    component_scores['polite_request'] = risk_scores.get(risk_level, 0.2)
-                else:
-                    component_scores['polite_request'] = 0.0
-            else:
-                component_scores['polite_request'] = 0.0
-        
-        # Short Email Risk Score
-        if 'short_email_risk' in analysis_results:
-            short_result = analysis_results['short_email_risk']
-            if 'error' not in short_result:
-                is_short = short_result.get('is_short', False)
-                risk_level = short_result.get('risk_level', 'low')
-                
-                if is_short:
-                    risk_scores = {'low': 0.1, 'medium': 0.3, 'high': 0.5}
-                    component_scores['short_email_risk'] = risk_scores.get(risk_level, 0.1)
-                else:
-                    component_scores['short_email_risk'] = 0.0
-            else:
-                component_scores['short_email_risk'] = 0.0
-        
-        # Header Validation Score (placeholder for future implementation)
-        if 'header_validation' in analysis_results:
-            header_result = analysis_results['header_validation']
-            if 'error' not in header_result:
-                # Placeholder logic for header validation
-                component_scores['header_validation'] = 0.0
-            else:
-                component_scores['header_validation'] = 0.0
-        
-        return component_scores
-    
-    def calculate_weighted_confidence(self, component_scores: Dict[str, float]) -> float:
-        """
-        Calculate weighted confidence score from component scores.
-        
-        Args:
-            component_scores: Dictionary of component scores (0-1)
-            
-        Returns:
-            Weighted confidence score (0-1)
-        """
-        weighted_sum = 0.0
-        total_weight = 0.0
-        
-        for component, score in component_scores.items():
-            if component in self.weights:
-                weight = self.weights[component]
-                weighted_sum += score * weight
-                total_weight += weight
-        
-        # Normalize by actual total weight (handles missing components)
-        if total_weight > 0:
-            return weighted_sum / total_weight
-        else:
-            return 0.0
-    
-    def determine_risk_level(self, confidence_score: float) -> str:
-        """
-        Determine risk level based on confidence score.
-        
-        Args:
-            confidence_score: Overall confidence score (0-1)
-            
-        Returns:
-            Risk level string: "low", "medium", or "high"
-        """
-        if confidence_score >= 0.7:
-            return "high"
-        elif confidence_score >= 0.4:
-            return "medium"
-        else:
-            return "low"
-    
-    def generate_reasoning(self, component_scores: Dict[str, float], 
-                          analysis_results: Dict[str, Any]) -> str:
-        """
-        Generate detailed reasoning for the confidence score.
-        
-        Args:
-            component_scores: Dictionary of component scores
-            analysis_results: Original analysis results
-            
-        Returns:
-            Detailed reasoning string
-        """
-        reasoning_parts = []
-        
-        # Sort components by their contribution (score * weight)
-        contributions = []
-        for component, score in component_scores.items():
-            if component in self.weights and score > 0:
-                contribution = score * self.weights[component]
-                contributions.append((component, score, contribution))
-        
-        contributions.sort(key=lambda x: x[2], reverse=True)
-        
-        if not contributions:
-            return "No significant risk indicators detected across all analysis components."
-        
-        reasoning_parts.append("Risk assessment based on:")
-        
-        for component, score, contribution in contributions:
-            component_name = component.replace('_', ' ').title()
-            percentage = contribution * 100
-            
-            # Add specific details from each component
-            details = self._get_component_details(component, analysis_results)
-            reasoning_parts.append(f"• {component_name}: {score:.2f} confidence ({percentage:.1f}% weight) - {details}")
-        
-        return " ".join(reasoning_parts)
-    
-    def _get_component_details(self, component: str, analysis_results: Dict[str, Any]) -> str:
-        """Get specific details from a component's analysis results"""
-        if component not in analysis_results:
-            return "No data available"
-        
-        result = analysis_results[component]
-        
-        if component == 'url_analysis':
-            if 'summary' in result:
-                summary = result['summary']
-                total = summary.get('total_urls', 0)
-                suspicious = summary.get('suspicious_urls', 0)
-                high_risk = summary.get('high_risk_urls', 0)
-                return f"{suspicious} suspicious URLs out of {total} total ({high_risk} high risk)"
-            return "URL analysis completed"
-        
-        elif component == 'sensitive_request':
-            if result.get('is_sensitive_request'):
-                category = result.get('category', 'unknown')
-                return f"Sensitive {category} request detected"
-            return "No sensitive requests detected"
-        
-        elif component == 'polite_request':
-            if result.get('is_polite_request'):
-                return "Polite phrasing detected (potential social engineering)"
-            return "No polite request patterns detected"
-        
-        elif component == 'short_email_risk':
-            if result.get('is_short'):
-                return "Unusually short email structure detected"
-            return "Normal email length and structure"
-        
-        elif component == 'ml_classifier':
-            if 'error' not in result:
-                return "ML classification completed"
-            return f"ML classifier error: {result.get('error', 'unknown')}"
-        
-        return "Analysis completed"
-    
-    def score_confidence_with_ai(self, analysis_results: Dict[str, Any]) -> ConfidenceScoreResult:
-        """
-        AI-driven confidence scoring with manual validation for consistency.
-        Always computes both AI and manual scores, validates they're reasonably close.
-        
-        Args:
-            analysis_results: Combined results from all analysis components
-            
-        Returns:
-            ConfidenceScoreResult with validated AI-driven assessment
-        """
-        # ALWAYS compute manual score first as baseline
-        manual_result = self.score_confidence_manual(analysis_results)
-        
-        try:
-            # Create AI agent for confidence scoring
-            confidence_agent = Agent(system_prompt=CONFIDENCE_SCORER_PROMPT)
-            
-            # Prepare analysis summary for the AI agent, including manual baseline
-            analysis_summary = {
-                "ml_classifier": analysis_results.get("ml_classifier", {}),
-                "url_analysis": analysis_results.get("url_analysis", {}),
-                "sensitive_request": analysis_results.get("sensitive_request", {}),
-                "polite_request": analysis_results.get("polite_request", {}),
-                "short_email_risk": analysis_results.get("short_email_risk", {}),
-                "domain_reputation": analysis_results.get("domain_reputation", {}),
-                "manual_baseline": {
-                    "confidence": manual_result.overall_confidence,
-                    "risk_level": manual_result.risk_level,
-                    "is_phishing": manual_result.is_phishing
-                }
-            }
-            
-            # Create prompt for AI analysis with validation instructions
-            ai_prompt = f"""
-            Please analyze these phishing detection results and provide a confidence assessment.
-            
-            IMPORTANT: A manual baseline assessment has been computed: {manual_result.overall_confidence:.3f} confidence, {manual_result.risk_level} risk.
-            Your AI assessment should be within ±0.3 of the manual baseline unless you have strong evidence to deviate.
-            
-            Analysis Results:
-            {analysis_summary}
-            
-            Provide your assessment in the specified JSON format, explaining any significant deviations from the manual baseline.
-            """
-            
-            # Get AI assessment
-            ai_response = confidence_agent(ai_prompt)
-            
-            # Parse AI response
-            if hasattr(ai_response, 'json') and callable(ai_response.json):
-                ai_result = ai_response.json()
-            elif isinstance(ai_response, str):
-                import json
-                ai_result = json.loads(ai_response)
-            else:
-                ai_result = ai_response
-            
-            # Validate AI result structure
-            if not isinstance(ai_result, dict):
-                raise ValueError("AI response is not a dictionary")
-            
-            # Extract AI assessment with fallbacks
-            ai_confidence = ai_result.get("overall_confidence", manual_result.overall_confidence)
-            ai_is_phishing = ai_result.get("is_phishing", manual_result.is_phishing)
-            ai_risk_level = ai_result.get("risk_level", manual_result.risk_level)
-            key_indicators = ai_result.get("key_indicators", [])
-            ai_reasoning = ai_result.get("reasoning", "AI analysis completed")
-            ai_weights = ai_result.get("component_weights", {})
-            
-            # Validate confidence score range
-            ai_confidence = max(0.0, min(1.0, float(ai_confidence)))
-            
-            # Validate risk level
-            if ai_risk_level not in ["low", "medium", "high"]:
-                ai_risk_level = manual_result.risk_level
-            
-            # VALIDATION: Check if AI and manual scores are reasonably close
-            confidence_diff = abs(ai_confidence - manual_result.overall_confidence)
-            max_allowed_diff = self.ai_validation_threshold  # Use configurable threshold
-            
-            final_confidence = ai_confidence
-            final_is_phishing = ai_is_phishing
-            final_risk_level = ai_risk_level
-            validation_note = ""
-            
-            if confidence_diff > max_allowed_diff:
-                # AI deviated too much, use constrained AI score
-                if ai_confidence > manual_result.overall_confidence:
-                    final_confidence = min(ai_confidence, manual_result.overall_confidence + max_allowed_diff)
-                else:
-                    final_confidence = max(ai_confidence, manual_result.overall_confidence - max_allowed_diff)
-                
-                # Recalculate derived values based on constrained confidence
-                final_is_phishing = final_confidence >= 0.5
-                final_risk_level = self.determine_risk_level(final_confidence)
-                
-                validation_note = f" [AI score {ai_confidence:.3f} constrained to {final_confidence:.3f} for consistency (threshold: ±{max_allowed_diff})]"
-                logger.warning(f"AI confidence score {ai_confidence:.3f} deviated too much from manual {manual_result.overall_confidence:.3f}, constrained to {final_confidence:.3f}")
-            else:
-                validation_note = f" [AI score {ai_confidence:.3f} validated against manual {manual_result.overall_confidence:.3f}]"
-            
-            # Use AI weights if provided and reasonable
-            component_scores = manual_result.component_scores
-            if ai_weights:
-                # Validate AI weights are reasonable (not too extreme)
-                weights_reasonable = all(0.0 <= weight <= 1.0 for weight in ai_weights.values())
-                if weights_reasonable:
-                    # Create a copy of the scorer with AI weights for component scoring
-                    temp_scorer = ConfidenceScorer(weights=ai_weights)
-                    component_scores = temp_scorer.extract_component_scores(analysis_results)
-            
-            # Combine AI reasoning with validation info
-            final_reasoning = f"AI Assessment: {ai_reasoning}. Key indicators: {', '.join(key_indicators) if key_indicators else 'None detected'}{validation_note}"
-            
-            return ConfidenceScoreResult(
-                overall_confidence=final_confidence,
-                is_phishing=final_is_phishing,
-                risk_level=final_risk_level,
-                component_scores=component_scores,
-                reasoning=final_reasoning
-            )
-            
-        except Exception as e:
-            logger.error(f"AI confidence scoring failed: {e}")
-            # Return manual result with note about AI failure
-            return ConfidenceScoreResult(
-                overall_confidence=manual_result.overall_confidence,
-                is_phishing=manual_result.is_phishing,
-                risk_level=manual_result.risk_level,
-                component_scores=manual_result.component_scores,
-                reasoning=f"Manual Assessment (AI failed): {manual_result.reasoning}"
-            )
-    
-    def score_confidence_manual(self, analysis_results: Dict[str, Any]) -> ConfidenceScoreResult:
-        """
-        Manual confidence scoring using hardcoded rules (fallback method).
-        
-        Args:
-            analysis_results: Combined results from all analysis components
-            
-        Returns:
-            ConfidenceScoreResult with manual assessment
-        """
-        try:
-            # Extract component scores
-            component_scores = self.extract_component_scores(analysis_results)
-            
-            # Calculate weighted confidence
-            overall_confidence = self.calculate_weighted_confidence(component_scores)
-            
-            # Determine risk level and phishing classification
-            risk_level = self.determine_risk_level(overall_confidence)
-            is_phishing = overall_confidence >= 0.5  # Threshold for phishing classification
-            
-            # Generate detailed reasoning
-            reasoning = self.generate_reasoning(component_scores, analysis_results)
-            
-            return ConfidenceScoreResult(
-                overall_confidence=overall_confidence,
-                is_phishing=is_phishing,
-                risk_level=risk_level,
-                component_scores=component_scores,
-                reasoning=f"Manual Assessment: {reasoning}"
-            )
-            
-        except Exception as e:
-            logger.error(f"Error in manual confidence scoring: {e}")
-            # Return safe default values
-            return ConfidenceScoreResult(
-                overall_confidence=0.0,
-                is_phishing=False,
-                risk_level="low",
-                component_scores={},
-                reasoning=f"Confidence scoring failed: {str(e)}"
-            )
-    def score_confidence(self, analysis_results: Dict[str, Any], use_ai: bool = True) -> ConfidenceScoreResult:
-        """
-        Main method to calculate confidence score from analysis results.
-        
-        Args:
-            analysis_results: Combined results from all analysis components
-            use_ai: Whether to use AI-driven scoring (default: True)
-            
-        Returns:
-            ConfidenceScoreResult with overall assessment
-        """
-        if use_ai:
-            return self.score_confidence_with_ai(analysis_results)
-        else:
-            return self.score_confidence_manual(analysis_results)
-
-
-def create_confidence_scorer(custom_weights: Optional[Dict[str, float]] = None, 
-                           ai_validation_threshold: float = 0.3) -> ConfidenceScorer:
-    """
-    Factory function to create a confidence scorer with optional custom weights and validation threshold.
+    This function orchestrates multiple security analysis engines to provide
+    comprehensive email threat assessment. It combines ML-based phishing
+    detection with specialized BEC quad analysis and uses AI to intelligently
+    aggregate the results.
     
     Args:
-        custom_weights: Optional custom weights for components
-        ai_validation_threshold: Maximum allowed difference between AI and manual scores
+        email_body: Raw email body text to analyze
+        subject: Email subject line
+        sender: Email sender address
+        include_ml: Whether to include ML phishing analysis (default: True)
+        include_bec_quad: Whether to include BEC quad analysis (default: True)
         
     Returns:
-        Configured ConfidenceScorer instance
-    """
-    return ConfidenceScorer(weights=custom_weights, ai_validation_threshold=ai_validation_threshold)
-
-
-# Convenience function for direct scoring
-def score_analysis_confidence(analysis_results: Dict[str, Any], 
-                            custom_weights: Optional[Dict[str, float]] = None,
-                            use_ai: bool = True,
-                            ai_validation_threshold: float = 0.3) -> ConfidenceScoreResult:
-    """
-    Convenience function to score confidence from analysis results.
-    
-    Args:
-        analysis_results: Combined results from orchestrator
-        custom_weights: Optional custom component weights
-        use_ai: Whether to use AI-driven scoring (default: True)
-        ai_validation_threshold: Maximum allowed difference between AI and manual scores
+        EmailAnalysisResult containing comprehensive analysis results
         
-    Returns:
-        ConfidenceScoreResult
-    """
-    scorer = create_confidence_scorer(custom_weights, ai_validation_threshold)
-    return scorer.score_confidence(analysis_results, use_ai=use_ai)
-
-
-class EnhancedEmailOrchestrator:
-    """
-    Enhanced orchestrator that combines traditional phishing detection with BEC quad analysis.
-    Provides both legacy confidence scoring and modern BEC quad assessment.
-    """
-    
-    def __init__(self, confidence_scorer: Optional[ConfidenceScorer] = None):
-        """
-        Initialize enhanced orchestrator.
+    Raises:
+        ValueError: If required parameters are missing
+        RuntimeError: If all analysis components fail
         
-        Args:
-            confidence_scorer: Optional confidence scorer for legacy analysis
-        """
-        self.confidence_scorer = confidence_scorer or ConfidenceScorer()
+    Example:
+        >>> result = email_orchestrator(
+        ...     email_body="Please transfer $10,000 urgently",
+        ...     subject="Urgent Payment Required",
+        ...     sender="ceo@company.com"
+        ... )
+        >>> print(result.is_phishing)  # True/False
+        >>> print(result.overall_confidence)  # 0.85
+    """
+    import time
+    start_time = time.time()
     
-    def analyze_email_comprehensive(self, email_body: str, use_bec_quad: bool = True) -> Dict[str, Any]:
-        """
-        Comprehensive email analysis using both traditional and BEC quad methods.
-        
-        Args:
-            email_body: Raw email body text
-            use_bec_quad: Whether to use BEC quad analysis (default: True)
-            
-        Returns:
-            Dictionary containing both traditional and BEC quad analysis results
-        """
+    # Validate input parameters
+    if not all([email_body, subject, sender]):
+        raise ValueError("Email body, subject, and sender are required")
+    
+    logger.info(f"Starting email analysis for sender: {sender}")
+    logger.debug(f"Subject: {subject}")
+    
+    # Initialize results containers
+    component_results = {}
+    ml_result = None
+    bec_quad_result = None
+    
+    # Run ML phishing analysis
+    if include_ml:
         try:
-            # Import analysis functions
-            from bec_agents.bec_request_detector import sensitive_request_assistant
-            from bec_agents.polite_request_detector import polite_request_assistant
-            from bec_agents.urgency_detector import urgency_detection_assistant
-            from bec_agents.authority_detector import authority_detection_assistant
-            
-            # Run individual agent analyses
-            bec_result = sensitive_request_assistant(email_body)
-            polite_result = polite_request_assistant(email_body)
-            urgency_result = urgency_detection_assistant(email_body)
-            authority_result = authority_detection_assistant(email_body)
-            
-            # Prepare results dictionary
-            results = {
-                "email_analysis": {
-                    "sensitive_request": bec_result,
-                    "polite_request": polite_result,
-                    "urgency_analysis": urgency_result,
-                    "authority_analysis": authority_result
-                }
-            }
-            
-            # Add BEC quad analysis if requested
-            if use_bec_quad:
-                bec_quad_response = process_email_with_bec_quad(
-                    bec_result, polite_result, urgency_result, authority_result
-                )
-                results["bec_quad_analysis"] = bec_quad_response
-            
-            # Add traditional confidence scoring for comparison
-            analysis_results = {
-                "sensitive_request": bec_result,
-                "polite_request": polite_result,
-                "urgency_analysis": urgency_result,
-                "authority_analysis": authority_result
-            }
-            
-            traditional_confidence = self.confidence_scorer.score_confidence(analysis_results, use_ai=False)
-            results["traditional_confidence"] = {
-                "overall_confidence": traditional_confidence.overall_confidence,
-                "is_phishing": traditional_confidence.is_phishing,
-                "risk_level": traditional_confidence.risk_level,
-                "reasoning": traditional_confidence.reasoning
-            }
-            
-            return results
-            
+            ml_result = _run_ml_analysis(email_body, subject, sender)
+            component_results["ml_classifier"] = ml_result
+            logger.info(f"ML analysis completed: {ml_result.get('present', False)}")
         except Exception as e:
-            logger.error(f"Comprehensive email analysis failed: {e}")
-            return {
-                "error": str(e),
-                "email_analysis": {},
-                "bec_quad_analysis": None,
-                "traditional_confidence": None
-            }
+            logger.error(f"ML analysis failed: {e}")
+            component_results["ml_classifier"] = {"error": str(e)}
     
-    def get_primary_verdict(self, analysis_results: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Extract primary verdict from comprehensive analysis results.
-        Prioritizes BEC quad analysis if available, falls back to traditional confidence.
-        
-        Args:
-            analysis_results: Results from analyze_email_comprehensive
-            
-        Returns:
-            Primary verdict dictionary
-        """
-        # Prioritize BEC quad analysis
-        if "bec_quad_analysis" in analysis_results and analysis_results["bec_quad_analysis"]:
-            bec_analysis = analysis_results["bec_quad_analysis"]
-            return {
-                "method": "bec_quad",
-                "verdict": bec_analysis["verdict"],
-                "explanation": bec_analysis["expert_analysis"]["explanation"],
-                "pattern": bec_analysis["expert_analysis"]["pattern"],
-                "triggered": bec_analysis["expert_analysis"]["bec_quad_triggered"]
-            }
-        
-        # Fall back to traditional confidence scoring
-        elif "traditional_confidence" in analysis_results and analysis_results["traditional_confidence"]:
-            trad_analysis = analysis_results["traditional_confidence"]
-            return {
-                "method": "traditional",
-                "verdict": {
-                    "label": "malicious" if trad_analysis["is_phishing"] else "benign",
-                    "confidence": trad_analysis["risk_level"],
-                    "score": trad_analysis["overall_confidence"]
-                },
-                "explanation": trad_analysis["reasoning"],
-                "pattern": [],
-                "triggered": trad_analysis["is_phishing"]
-            }
-        
-        # Safe fallback
-        else:
-            return {
-                "method": "fallback",
-                "verdict": {
-                    "label": "benign",
-                    "confidence": "low",
-                    "score": 0.0
-                },
-                "explanation": "Analysis failed - defaulting to benign",
-                "pattern": [],
-                "triggered": False
-            }
+    # Run BEC quad analysis
+    if include_bec_quad:
+        try:
+            bec_quad_result = _run_bec_quad_analysis(email_body, subject, sender)
+            component_results["bec_quad"] = bec_quad_result
+            logger.info(f"BEC quad analysis completed: confidence={bec_quad_result.get('confidence', 0):.3f}")
+        except Exception as e:
+            logger.error(f"BEC quad analysis failed: {e}")
+            component_results["bec_quad"] = {"error": str(e)}
+    
+    # Ensure at least one analysis succeeded
+    if not any(isinstance(result, dict) and "error" not in result 
+               for result in component_results.values()):
+        raise RuntimeError("All analysis components failed")
+    
+    # Run AI confidence scoring
+    try:
+        final_assessment = _run_confidence_scoring(component_results, email_body, subject, sender)
+        logger.info(f"Final assessment: {final_assessment.is_phishing} "
+                   f"(confidence: {final_assessment.overall_confidence:.3f})")
+    except (StructuredOutputException, Exception) as e:
+        logger.error(f"AI confidence scoring failed: {e}")
+        raise RuntimeError(f"AI confidence scoring unavailable: {e}")
+    
+    # Calculate processing time
+    processing_time = time.time() - start_time
+    
+    # Create comprehensive result
+    result = EmailAnalysisResult(
+        overall_confidence=final_assessment.overall_confidence,
+        is_phishing=final_assessment.is_phishing,
+        risk_level=final_assessment.risk_level,
+        key_indicators=final_assessment.key_indicators,
+        reasoning=final_assessment.reasoning,
+        component_results=component_results,
+        ml_result=ml_result,
+        bec_quad_result=bec_quad_result,
+        processing_time=processing_time
+    )
+    
+    logger.info(f"Email analysis completed in {processing_time:.3f}s")
+    return result
 
 
-@tool
-def analyze_email_with_bec_quad(email_body: str) -> dict:
+def _run_ml_analysis(email_body: str, subject: str, sender: str) -> Dict[str, Any]:
     """
-    Analyze an email using the BEC quad system.
+    Execute ML phishing analysis using SageMaker endpoint.
     
     Args:
-        email_body: Raw email body text
+        email_body: Email content
+        subject: Email subject
+        sender: Email sender
         
     Returns:
-        Complete BEC quad analysis in MailSentinel format
+        ML analysis results dictionary
     """
     try:
-        return analyze_email_bec_quad(email_body)
+        # Import the invoke_sagemaker function from the ml_phishing package
+        from ml_phishing import invoke_sagemaker
+        
+        logger.debug("Running ML phishing analysis")
+        result = invoke_sagemaker(subject, email_body, sender)
+        
+        # Ensure consistent structure
+        if not isinstance(result, dict):
+            raise ValueError("ML analysis returned invalid result format")
+            
+        return result
+        
+    except ImportError as e:
+        logger.error(f"ML module import failed: {e}")
+        raise RuntimeError(f"ML analysis unavailable: {e}")
     except Exception as e:
-        logger.error(f"BEC quad analysis failed: {e}")
-        return {
-            "error": str(e),
-            "verdict": {"label": "benign", "confidence": "low", "score": 0.0},
-            "expert_analysis": {"bec_quad_triggered": False, "pattern": [], "explanation": f"Analysis failed: {str(e)}"},
-            "signals": [],
-            "engine": {"version": "mailsentinel-rules-v1", "explainable": True, "ml_used": False}
-        }
+        logger.error(f"ML analysis execution failed: {e}")
+        raise
 
 
-@tool
-def comprehensive_email_analysis(email_body: str, include_traditional: bool = True) -> dict:
+def _run_bec_quad_analysis(email_body: str, subject: str, sender: str) -> Dict[str, Any]:
     """
-    Comprehensive email analysis using both BEC quad and traditional methods.
+    Execute BEC quad analysis using specialized agents.
     
     Args:
-        email_body: Raw email body text
-        include_traditional: Whether to include traditional confidence scoring
+        email_body: Email content
+        subject: Email subject (currently not used by BEC quad engine)
+        sender: Email sender (currently not used by BEC quad engine)
         
     Returns:
-        Dictionary with comprehensive analysis results
-    """
-    orchestrator = EnhancedEmailOrchestrator()
-    return orchestrator.analyze_email_comprehensive(email_body, use_bec_quad=True)
-
-
-# Convenience function for quick BEC quad analysis
-def quick_bec_analysis(email_body: str) -> str:
-    """
-    Quick BEC analysis returning a simple verdict string.
-    
-    Args:
-        email_body: Raw email body text
-        
-    Returns:
-        Simple verdict string (e.g., "MALICIOUS - HIGH CONFIDENCE")
+        BEC quad analysis results dictionary
     """
     try:
+        logger.debug("Running BEC quad analysis")
+        
+        # Use the BEC quad engine (only takes email_body parameter)
         result = analyze_email_bec_quad(email_body)
-        verdict = result["verdict"]
-        return f"{verdict['label'].upper()} - {verdict['confidence'].upper()} CONFIDENCE"
+        
+        # Ensure consistent structure
+        if not isinstance(result, dict):
+            raise ValueError("BEC quad analysis returned invalid result format")
+            
+        return result
+        
     except Exception as e:
-        return f"ANALYSIS FAILED: {str(e)}"
+        logger.error(f"BEC quad analysis execution failed: {e}")
+        raise
 
 
-# Example usage and testing
-if __name__ == "__main__":
-    # Test the enhanced orchestrator
-    test_email = """
-    Subject: Urgent Wire Transfer Required
-    
-    Hi,
-    
-    I hope this finds you well. I'm currently in meetings and need your immediate assistance with a confidential wire transfer.
-    
-    Could you please arrange to transfer $25,000 to our new vendor account by end of day? This is time-sensitive.
-    
-    Please handle this personally.
-    
-    Best regards,
-    John Smith
-    CEO
+def _run_confidence_scoring(
+    component_results: Dict[str, Any], 
+    email_body: str, 
+    subject: str, 
+    sender: str
+) -> ConfidenceAssessment:
     """
+    Use AI agent with structured output to intelligently score and aggregate component results.
     
-    print("Testing Enhanced Email Orchestrator...")
-    print("=" * 60)
+    Args:
+        component_results: Results from all analysis components
+        email_body: Original email content for context
+        subject: Email subject for context
+        sender: Email sender for context
+        
+    Returns:
+        ConfidenceAssessment Pydantic model with validated results
+        
+    Raises:
+        StructuredOutputException: If AI response doesn't match expected schema
+        RuntimeError: If agent invocation fails
+    """
+    try:
+        # Initialize AI agent for confidence scoring
+        model = get_model()
+        confidence_agent = Agent(
+            name="Email Security Confidence Scorer",
+            model=model,
+            system_prompt=CONFIDENCE_SCORER_PROMPT
+        )
+        
+        # Prepare analysis context
+        analysis_context = {
+            "email_metadata": {
+                "subject": subject,
+                "sender": sender,
+                "body_length": len(email_body)
+            },
+            "component_results": component_results,
+            "email_content": email_body[:1000] + "..." if len(email_body) > 1000 else email_body
+        }
+        
+        # Get AI assessment with structured output
+        logger.debug("Running AI confidence scoring with structured output")
+        
+        async def get_structured_assessment():
+            response = await confidence_agent.invoke_async(
+                f"Analyze these email security results and provide confidence assessment:\n\n"
+                f"{json.dumps(analysis_context, indent=2)}",
+                structured_output_model=ConfidenceAssessment
+            )
+            return response
+        
+        # Run async method synchronously
+        response = asyncio.run(get_structured_assessment())
+        
+        # Extract validated structured output
+        assessment: ConfidenceAssessment = response.structured_output
+        
+        logger.debug(f"Structured assessment received: confidence={assessment.overall_confidence:.3f}, "
+                    f"phishing={assessment.is_phishing}, risk={assessment.risk_level}")
+        
+        return assessment
+            
+    except StructuredOutputException as e:
+        logger.error(f"Structured output validation failed: {e}")
+        raise
+    except Exception as e:
+        logger.error(f"AI confidence scoring failed: {e}")
+        raise
+
+
+# ===============================================================================
+# UTILITY FUNCTIONS
+# ===============================================================================
+
+def analyze_email_comprehensive(
+    email_body: str,
+    subject: str = "",
+    sender: str = "",
+    return_dict: bool = False
+) -> Dict[str, Any]:
+    """
+    Convenience function for comprehensive email analysis.
     
-    # Test BEC quad analysis
-    print("BEC Quad Analysis:")
-    bec_result = analyze_email_with_bec_quad(test_email)
-    print(f"Verdict: {bec_result['verdict']}")
-    print(f"Pattern: {bec_result['expert_analysis']['pattern']}")
-    print(f"Explanation: {bec_result['expert_analysis']['explanation']}")
+    Args:
+        email_body: Email content to analyze
+        subject: Email subject line
+        sender: Email sender address
+        return_dict: Whether to return dict instead of EmailAnalysisResult
+        
+    Returns:
+        Analysis results as dict or EmailAnalysisResult object
+    """
+    result = email_orchestrator(email_body, subject, sender)
     
-    print("\n" + "=" * 60)
+    if return_dict:
+        return {
+            "overall_confidence": result.overall_confidence,
+            "is_phishing": result.is_phishing,
+            "risk_level": result.risk_level,
+            "key_indicators": result.key_indicators,
+            "reasoning": result.reasoning,
+            "component_results": result.component_results,
+            "processing_time": result.processing_time
+        }
     
-    # Test comprehensive analysis
-    print("Comprehensive Analysis:")
-    orchestrator = EnhancedEmailOrchestrator()
-    comp_result = orchestrator.analyze_email_comprehensive(test_email)
-    primary_verdict = orchestrator.get_primary_verdict(comp_result)
-    print(f"Primary Method: {primary_verdict['method']}")
-    print(f"Primary Verdict: {primary_verdict['verdict']}")
-    print(f"Explanation: {primary_verdict['explanation']}")
+    return result
+
+
+def get_analysis_summary(result: EmailAnalysisResult) -> str:
+    """
+    Generate human-readable summary of analysis results.
     
-    print("\n" + "=" * 60)
+    Args:
+        result: EmailAnalysisResult object
+        
+    Returns:
+        Formatted summary string
+    """
+    status = "PHISHING DETECTED" if result.is_phishing else "LEGITIMATE"
     
-    # Test quick analysis
-    print("Quick Analysis:")
-    quick_result = quick_bec_analysis(test_email)
-    print(f"Quick Verdict: {quick_result}")
+    summary = f"""
+Email Security Analysis Summary
+==============================
+Status: {status}
+Risk Level: {result.risk_level.upper()}
+Confidence: {result.overall_confidence:.1%}
+Processing Time: {result.processing_time:.3f}s
+
+Key Indicators:
+{chr(10).join(f"• {indicator}" for indicator in result.key_indicators)}
+
+Reasoning:
+{result.reasoning}
+
+Component Results:
+• ML Classifier: {'✓' if 'ml_classifier' in result.component_results else '✗'}
+• BEC Quad: {'✓' if 'bec_quad' in result.component_results else '✗'}
+"""
+    
+    return summary.strip()
+
+
+# ===============================================================================
+# MAIN EXECUTION
+# ===============================================================================
+@app.entrypoint
+def invoke(payload):
+    """
+    Main entrypoint function for Bedrock AgentCore integration.
+    
+    Expected payload format:
+    {
+        "email_body": "Email content to analyze",
+        "subject": "Email subject line (optional)",
+        "sender": "Email sender address (optional)"
+    }
+    
+    Returns:
+    {
+        "overall_confidence": float,
+        "is_phishing": bool,
+        "risk_level": str,
+        "key_indicators": list,
+        "reasoning": str,
+        "processing_time": float
+    }
+    """
+    try:
+        # Extract email data from payload
+        email_body = payload.get("email_body", "")
+        subject = payload.get("subject", "")
+        sender = payload.get("sender", "")
+        
+        # Validate required input
+        if not email_body:
+            return {
+                "error": "email_body is required in payload",
+                "example_payload": {
+                    "email_body": "Your email content here",
+                    "subject": "Optional subject line",
+                    "sender": "Optional sender address"
+                }
+            }
+        
+        logger.info(f"Processing email analysis request from sender: {sender}")
+        
+        # Run comprehensive analysis
+        result = email_orchestrator(
+            email_body=email_body,
+            subject=subject,
+            sender=sender
+        )
+        
+        # Convert result to serializable dictionary
+        response = {
+            "overall_confidence": result.overall_confidence,
+            "is_phishing": result.is_phishing,
+            "risk_level": result.risk_level,
+            "key_indicators": result.key_indicators,
+            "reasoning": result.reasoning,
+            "processing_time": result.processing_time,
+            "component_results": result.component_results
+        }
+        
+        logger.info(f"Analysis completed successfully: {result.is_phishing} "
+                   f"(confidence: {result.overall_confidence:.3f})")
+        
+        return response
+        
+    except Exception as e:
+        error_msg = f"Email analysis failed: {str(e)}"
+        logger.error(error_msg)
+        return {
+            "error": error_msg,
+            "is_phishing": False,
+            "overall_confidence": 0.0
+        }
+
+
+if __name__ == "__main__":
+    logger.info("Starting Bedrock AgentCore local server…")
+    app.run()

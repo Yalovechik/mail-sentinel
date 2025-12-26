@@ -1,0 +1,13 @@
+To test 
+1. source ./.venv/bin/activate
+2. export credentials
+3. python3 email_security_orchestrator.py
+4.
+
+curl -X POST http://localhost:8080/invocations \
+  -H "Content-Type: application/json" \
+  -d '{
+    "email_body": "Please transfer funds urgently",
+    "subject": "Urgent",
+    "sender": "ceo@company.com"
+  }'
