@@ -52,6 +52,16 @@ export class MailSentinelStack extends cdk.Stack {
       autoDeleteObjects: config.autoDeleteObjects,
     });
 
+    // S3 Bucket for storing raw emails
+    const cleanBucket = new s3.Bucket(this, "CleanBucket", {
+      bucketName: `${prefix}-clean-emails-${environment}-${account}`,
+      versioned: true,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      removalPolicy: config.removalPolicy,
+      autoDeleteObjects: config.autoDeleteObjects,
+    });
+
     // DynamoDB table for sender tracking
     const senderTable = new dynamodb.Table(this, "SenderTable", {
       tableName: `${prefix}-sender-tracking`,
@@ -93,6 +103,7 @@ export class MailSentinelStack extends cdk.Stack {
         memorySize: 512,
         environment: {
           EMAIL_BUCKET_NAME: emailBucket.bucketName,
+          CLEAN_BUCKET_NAME: cleanBucket.bucketName,
           SENDER_TABLE_NAME: senderTable.tableName,
           POWERTOOLS_SERVICE_NAME: "mail-sentinel",
           POWERTOOLS_LOG_LEVEL: config.logLevel,
@@ -115,6 +126,7 @@ export class MailSentinelStack extends cdk.Stack {
 
     // Grant permissions to Lambda
     emailBucket.grantRead(emailProcessorFunction);
+    cleanBucket.grantWrite(emailProcessorFunction);
     emailQueue.grantConsumeMessages(emailProcessorFunction);
     senderTable.grantReadWriteData(emailProcessorFunction);
 

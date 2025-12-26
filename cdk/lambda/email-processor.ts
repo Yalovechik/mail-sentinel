@@ -2,11 +2,17 @@ import { SQSEvent, SQSRecord, Context } from "aws-lambda";
 import { Logger } from "@aws-lambda-powertools/logger";
 import { Tracer } from "@aws-lambda-powertools/tracer";
 import { Metrics, MetricUnit } from "@aws-lambda-powertools/metrics";
-import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
+import {
+  S3Client,
+  GetObjectCommand,
+  PutObjectCommand,
+} from "@aws-sdk/client-s3";
 import { simpleParser, ParsedMail } from "mailparser";
 import { v4 as uuidv4 } from "uuid";
 import { createHash } from "crypto";
-import { trackSender, SenderRecord } from "./sender-tracking";
+import { trackSender, SenderRecord, generateSenderId } from "./sender-tracking";
+
+const CLEAN_BUCKET_NAME = process.env.CLEAN_BUCKET_NAME!;
 
 // Initialize Powertools
 const logger = new Logger({ serviceName: "mail-sentinel" });
@@ -35,6 +41,8 @@ interface EmailMessage {
       filename: string;
       contentType: string;
       size: number;
+      s3Url: string;
+      contentId?: string;
     }>;
   };
 }
@@ -171,13 +179,49 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
     // Extract body text (prefer text over html)
     const bodyText = parsedEmail.text || parsedEmail.html || "";
 
-    // Process attachments
-    const attachments =
-      parsedEmail.attachments?.map((att: any) => ({
-        filename: att.filename || "unknown",
-        contentType: att.contentType || "application/octet-stream",
-        size: att.size || 0,
-      })) || [];
+    // Generate senderId for attachment storage path
+    const senderId = generateSenderId(fromAddresses[0] || "unknown");
+
+    // Process attachments and store in S3
+    const attachmentsWithUrls = [];
+    if (parsedEmail.attachments?.length) {
+      for (const att of parsedEmail.attachments) {
+        if (!att.content) continue;
+
+        const s3Key = `attachments/${senderId}/${uuidv4()}-${att.filename || "unknown"}`;
+
+        try {
+          await s3Client.send(
+            new PutObjectCommand({
+              Bucket: CLEAN_BUCKET_NAME,
+              Key: s3Key,
+              Body: att.content,
+              ContentType: att.contentType,
+            }),
+          );
+
+          attachmentsWithUrls.push({
+            filename: att.filename || "unknown",
+            contentType: att.contentType || "application/octet-stream",
+            size: att.size || att.content.length,
+            s3Url: `s3://${bucketName}/${s3Key}`,
+            contentId: att.contentId || undefined, // useful for inline images
+          });
+
+          logger.info("Attachment stored successfully", {
+            filename: att.filename,
+            size: att.size || att.content.length,
+            s3Key: s3Key,
+          });
+        } catch (error) {
+          logger.error("Failed to store attachment", {
+            filename: att.filename,
+            error: error instanceof Error ? error.message : "Unknown error",
+          });
+          // Continue processing other attachments even if one fails
+        }
+      }
+    }
 
     // Parse date to ISO string
     let receivedAt: string;
@@ -200,7 +244,9 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
         size: emailContent.length,
         sha256,
         body: bodyText,
-        ...(attachments.length > 0 && { attachments }),
+        ...(attachmentsWithUrls.length > 0 && {
+          attachments: attachmentsWithUrls,
+        }),
       },
     };
 
@@ -248,7 +294,7 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
       subject: emailMessage.metadata.subject,
       size: emailMessage.metadata.size,
       bodyLength: emailMessage.metadata.body.length,
-      attachmentCount: attachments.length,
+      attachmentCount: attachmentsWithUrls.length,
       sha256: emailMessage.metadata.sha256.substring(0, 16) + "...", // Log partial hash for security
       senderStats: senderRecord
         ? {
