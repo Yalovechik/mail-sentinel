@@ -3,6 +3,8 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import * as ses from "aws-cdk-lib/aws-ses";
 import * as sesActions from "aws-cdk-lib/aws-ses-actions";
 import * as sqs from "aws-cdk-lib/aws-sqs";
+import * as sns from "aws-cdk-lib/aws-sns";
+import * as snsSubscriptions from "aws-cdk-lib/aws-sns-subscriptions";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as lambdaNodejs from "aws-cdk-lib/aws-lambda-nodejs";
 import * as s3Notifications from "aws-cdk-lib/aws-s3-notifications";
@@ -52,6 +54,16 @@ export class MailSentinelStack extends cdk.Stack {
       autoDeleteObjects: config.autoDeleteObjects,
     });
 
+    // S3 Bucket for storing raw emails in organized structure
+    const rawEmailBucket = new s3.Bucket(this, "RawEmailBucket", {
+      bucketName: `mailsentinel-raw-emails-${environment}`,
+      versioned: true,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      removalPolicy: config.removalPolicy,
+      autoDeleteObjects: config.autoDeleteObjects,
+    });
+
     // S3 Bucket for storing raw emails
     const cleanBucket = new s3.Bucket(this, "CleanBucket", {
       bucketName: `${prefix}-clean-emails-${environment}-${account}`,
@@ -90,6 +102,12 @@ export class MailSentinelStack extends cdk.Stack {
       removalPolicy: config.removalPolicy,
     });
 
+    // SNS Topic for email processing notifications
+    const emailProcessingTopic = new sns.Topic(this, "EmailProcessingTopic", {
+      topicName: `${prefix}-email-processing-${environment}`,
+      displayName: "Email Processing Notifications",
+    });
+
     // Lambda function for email processing
     const emailProcessorFunction = new lambdaNodejs.NodejsFunction(
       this,
@@ -126,11 +144,47 @@ export class MailSentinelStack extends cdk.Stack {
 
     // Grant permissions to Lambda
     emailBucket.grantRead(emailProcessorFunction);
-    cleanBucket.grantWrite(emailProcessorFunction);
+    rawEmailBucket.grantWrite(emailProcessorFunction);
     emailQueue.grantConsumeMessages(emailProcessorFunction);
     senderTable.grantReadWriteData(emailProcessorFunction);
+    emailProcessingTopic.grantPublish(emailProcessorFunction);
+    cleanBucket.grantWrite(emailProcessorFunction);
 
-    // SQS Event Source for Lambda
+    // Lambda function for raw email processing (Lambda2)
+    const rawEmailProcessorFunction = new lambdaNodejs.NodejsFunction(
+      this,
+      "RawEmailProcessor",
+      {
+        functionName: `${prefix}-raw-email-processor-${environment}`,
+        runtime: lambda.Runtime.NODEJS_20_X,
+        entry: path.join(__dirname, "../lambda/raw-email-processor.ts"),
+        handler: "handler",
+        timeout: cdk.Duration.minutes(5),
+        memorySize: 512,
+        environment: {
+          RAW_EMAIL_BUCKET_NAME: rawEmailBucket.bucketName,
+          POWERTOOLS_SERVICE_NAME: "raw-email-processor",
+          POWERTOOLS_LOG_LEVEL: config.logLevel,
+          LOG_LEVEL: config.logLevel,
+          ENVIRONMENT: environment,
+        },
+        bundling: {
+          externalModules: ["@aws-lambda-powertools/commons"],
+          nodeModules: [
+            "@aws-lambda-powertools/logger",
+            "@aws-lambda-powertools/tracer",
+            "@aws-lambda-powertools/metrics",
+          ],
+        },
+        deadLetterQueue: dlq,
+      },
+    );
+
+    // Grant permissions to Lambda2
+    rawEmailBucket.grantReadWrite(rawEmailProcessorFunction);
+    emailBucket.grantRead(rawEmailProcessorFunction);
+
+    // SQS Event Source for Lambda1 (existing email processor)
     emailProcessorFunction.addEventSource(
       new SqsEventSource(emailQueue, {
         batchSize: 10,
@@ -138,10 +192,21 @@ export class MailSentinelStack extends cdk.Stack {
       }),
     );
 
-    // S3 notification to SQS when new email arrives
+    // SNS Subscriptions
+    // Lambda1 receives messages via SQS (existing flow: SNS → SQS → Lambda1)
+    emailProcessingTopic.addSubscription(
+      new snsSubscriptions.SqsSubscription(emailQueue),
+    );
+
+    // Lambda2 receives messages directly from SNS (SNS → Lambda2)
+    emailProcessingTopic.addSubscription(
+      new snsSubscriptions.LambdaSubscription(rawEmailProcessorFunction),
+    );
+
+    // S3 notification to SNS when new email arrives (S3 → SNS → Lambda1 & Lambda2)
     emailBucket.addEventNotification(
       s3.EventType.OBJECT_CREATED,
-      new s3Notifications.SqsDestination(emailQueue),
+      new s3Notifications.SnsDestination(emailProcessingTopic),
       { prefix: "emails/" },
     );
 
@@ -186,6 +251,21 @@ export class MailSentinelStack extends cdk.Stack {
     new cdk.CfnOutput(this, "SenderTableName", {
       value: senderTable.tableName,
       description: "DynamoDB table for sender tracking",
+    });
+
+    new cdk.CfnOutput(this, "RawEmailBucketName", {
+      value: rawEmailBucket.bucketName,
+      description: "S3 Bucket for storing raw emails",
+    });
+
+    new cdk.CfnOutput(this, "EmailProcessingTopicArn", {
+      value: emailProcessingTopic.topicArn,
+      description: "SNS Topic for email processing notifications",
+    });
+
+    new cdk.CfnOutput(this, "RawEmailProcessorFunctionName", {
+      value: rawEmailProcessorFunction.functionName,
+      description: "Lambda function for raw email processing",
     });
 
     new cdk.CfnOutput(this, "SESRuleSetName", {

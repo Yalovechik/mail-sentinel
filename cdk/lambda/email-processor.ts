@@ -105,11 +105,14 @@ const processEmailRecord = async (record: SQSRecord): Promise<void> => {
   try {
     logger.info("Processing SQS record", { messageId: record.messageId });
 
-    // Parse S3 event from SQS message
-    const s3Event = JSON.parse(record.body);
+    // Parse SNS message from SQS message body (SNS → SQS → Lambda flow)
+    const snsMessage = JSON.parse(record.body);
+
+    // Extract S3 event from SNS message
+    const s3Event = JSON.parse(snsMessage.Message);
 
     if (!s3Event.Records || s3Event.Records.length === 0) {
-      logger.warn("No S3 records found in SQS message", {
+      logger.warn("No S3 records found in SNS message", {
         messageId: record.messageId,
       });
       return;
