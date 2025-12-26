@@ -1,8 +1,11 @@
 import { SQSEvent, SQSRecord, Context } from "aws-lambda";
 import { Logger } from "@aws-lambda-powertools/logger";
 import { Tracer } from "@aws-lambda-powertools/tracer";
-import { Metrics, MetricUnits } from "@aws-lambda-powertools/metrics";
+import { Metrics, MetricUnit } from "@aws-lambda-powertools/metrics";
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
+import { simpleParser, ParsedMail } from "mailparser";
+import { v4 as uuidv4 } from "uuid";
+import { createHash } from "crypto";
 
 // Initialize Powertools
 const logger = new Logger({ serviceName: "mail-sentinel" });
@@ -15,6 +18,26 @@ const metrics = new Metrics({
 // Initialize AWS SDK clients
 const s3Client = tracer.captureAWSv3Client(new S3Client({}));
 
+interface EmailMessage {
+  messageId: string;
+  bucket: string;
+  key: string;
+  metadata: {
+    from: string;
+    to: string[];
+    subject: string;
+    receivedAt: string;
+    size: number;
+    sha256: string;
+    body: string;
+    attachments?: Array<{
+      filename: string;
+      contentType: string;
+      size: number;
+    }>;
+  };
+}
+
 interface S3EventRecord {
   s3: {
     bucket: {
@@ -26,20 +49,40 @@ interface S3EventRecord {
   };
 }
 
+// Helper function to extract email addresses from parsed mail objects
+const extractEmailAddresses = (addressObj: any): string[] => {
+  if (!addressObj) return [];
+
+  if (Array.isArray(addressObj.value)) {
+    return addressObj.value
+      .map((addr: any) => addr.address || addr.text || "")
+      .filter(Boolean);
+  }
+
+  if (addressObj.text) {
+    return [addressObj.text];
+  }
+
+  if (typeof addressObj === "string") {
+    return [addressObj];
+  }
+
+  return [];
+};
+
 export const handler = async (
   event: SQSEvent,
   context: Context,
 ): Promise<void> => {
-  // Add correlation ID for tracing
-  tracer.putAnnotation("correlationId", context.awsRequestId);
+  // Set correlation ID in logger persistent keys
+  logger.appendKeys({ correlationId: context.awsRequestId });
 
   logger.info("Processing SQS event", {
     recordCount: event.Records.length,
-    correlationId: context.awsRequestId,
   });
 
   // Add custom metric
-  metrics.addMetric("EmailsReceived", MetricUnits.Count, event.Records.length);
+  metrics.addMetric("EmailsReceived", MetricUnit.Count, event.Records.length);
 
   for (const record of event.Records) {
     await processEmailRecord(record);
@@ -67,14 +110,14 @@ const processEmailRecord = async (record: SQSRecord): Promise<void> => {
       await processS3Record(s3Record);
     }
 
-    metrics.addMetric("EmailsProcessedSuccessfully", MetricUnits.Count, 1);
+    metrics.addMetric("EmailsProcessedSuccessfully", MetricUnit.Count, 1);
   } catch (error) {
     logger.error("Error processing email record", {
       error: error instanceof Error ? error.message : "Unknown error",
       messageId: record.messageId,
     });
 
-    metrics.addMetric("EmailProcessingErrors", MetricUnits.Count, 1);
+    metrics.addMetric("EmailProcessingErrors", MetricUnit.Count, 1);
     throw error; // Re-throw to trigger DLQ
   }
 };
@@ -104,40 +147,82 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
       return;
     }
 
-    // Convert stream to string
-    const emailContent = await response.Body.transformToString();
+    // Convert stream to buffer for mailparser
+    const emailBuffer = await response.Body.transformToByteArray();
+    const emailContent = Buffer.from(emailBuffer);
 
-    // Log email metadata (avoid logging full content for security)
-    const emailLines = emailContent.split("\n");
-    const headers = emailLines
-      .slice(0, 20)
-      .filter((line) => line.includes(":")); // First 20 lines with headers
+    // Parse email using mailparser
+    const parsedEmail: ParsedMail = await simpleParser(emailContent);
 
-    logger.info("Email processed successfully", {
+    // Generate messageId and calculate hash
+    const messageId = uuidv4();
+    const sha256 = createHash("sha256").update(emailContent).digest("hex");
+
+    // Extract email addresses properly
+    const fromAddresses = extractEmailAddresses(parsedEmail.from);
+    const toAddresses = extractEmailAddresses(parsedEmail.to);
+    const ccAddresses = extractEmailAddresses(parsedEmail.cc);
+    const bccAddresses = extractEmailAddresses(parsedEmail.bcc);
+
+    // Combine all recipient addresses
+    const allRecipients = [...toAddresses, ...ccAddresses, ...bccAddresses];
+
+    // Extract body text (prefer text over html)
+    const bodyText = parsedEmail.text || parsedEmail.html || "";
+
+    // Process attachments
+    const attachments =
+      parsedEmail.attachments?.map((att: any) => ({
+        filename: att.filename || "unknown",
+        contentType: att.contentType || "application/octet-stream",
+        size: att.size || 0,
+      })) || [];
+
+    // Parse date to ISO string
+    let receivedAt: string;
+    try {
+      receivedAt = parsedEmail.date?.toISOString() || new Date().toISOString();
+    } catch {
+      receivedAt = new Date().toISOString();
+    }
+
+    // Extract email metadata
+    const emailMessage: EmailMessage = {
+      messageId,
       bucket: bucketName,
       key: objectKey,
-      contentLength: emailContent.length,
-      headerCount: headers.length,
-      // Log some basic headers (be careful with sensitive data)
-      sampleHeaders: headers
-        .slice(0, 5)
-        .map((h) => h.split(":")[0])
-        .join(", "),
+      metadata: {
+        from: fromAddresses[0] || "unknown",
+        to: allRecipients,
+        subject: parsedEmail.subject || "No Subject",
+        receivedAt,
+        size: emailContent.length,
+        sha256,
+        body: bodyText,
+        ...(attachments.length > 0 && { attachments }),
+      },
+    };
+
+    // Log the structured email message
+    logger.info("📧 Parsed Email Message", {
+      emailMessage: emailMessage,
     });
 
-    // TODO: Add your email processing logic here
-    // For example:
-    // - Parse email headers and body
-    // - Extract attachments
-    // - Run security analysis
-    // - Store processed data in database
-    // - Send notifications
+    logger.info("Email processed successfully", {
+      messageId: emailMessage.messageId,
+      bucket: bucketName,
+      key: objectKey,
+      from: emailMessage.metadata.from,
+      to: emailMessage.metadata.to,
+      subject: emailMessage.metadata.subject,
+      size: emailMessage.metadata.size,
+      bodyLength: emailMessage.metadata.body.length,
+      attachmentCount: attachments.length,
+      sha256: emailMessage.metadata.sha256.substring(0, 16) + "...", // Log partial hash for security
+    });
 
-    console.log("📧 Email received and processed!");
-    console.log(`📁 Bucket: ${bucketName}`);
-    console.log(`🔑 Key: ${objectKey}`);
-    console.log(`📏 Size: ${emailContent.length} bytes`);
-    console.log(`📋 Headers found: ${headers.length}`);
+    // TODO: Publish to SNS
+    // await publishToSNS(emailMessage);
   } catch (error) {
     logger.error("Error processing S3 object", {
       error: error instanceof Error ? error.message : "Unknown error",
