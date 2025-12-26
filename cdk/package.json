@@ -9,8 +9,10 @@
     "watch": "tsc -w",
     "test": "jest",
     "test:unit": "jest test/lambda-unit.test.ts",
+    "test:sender": "jest test/sender-tracking.test.ts",
     "test:integration": "jest test/integration.test.ts --testTimeout=60000",
     "test:send-email": "ts-node scripts/test-email-sender.ts",
+    "query:sender": "ts-node scripts/query-sender.ts",
     "monitor:logs": "bash scripts/monitor-logs.sh",
     "cdk": "cdk",
     "deploy:sandbox": "AWS_PROFILE=llabsandbox NODE_ENV=sandbox cdk deploy --build --app 'npx ts-node bin/cdk.ts'"
@@ -33,6 +35,7 @@
     "@aws-lambda-powertools/metrics": "^2.9.0",
     "@aws-lambda-powertools/tracer": "^2.9.0",
     "@aws-sdk/client-s3": "^3.0.0",
+    "@aws-sdk/client-dynamodb": "^3.0.0",
     "aws-cdk-lib": "2.232.1",
     "constructs": "^10.0.0",
     "esbuild": "^0.27.2",

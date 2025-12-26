@@ -14,7 +14,6 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
 lib64/
 parts/
 sdist/
@@ -225,6 +224,9 @@ $RECYCLE.BIN/
 
 # MailSentinel Specific
 # ===================
+
+# CDK lib directory should be tracked (exception to Python lib/ ignore)
+!cdk/lib/
 
 # Log files
 *.log

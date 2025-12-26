@@ -6,6 +6,7 @@ import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 import { simpleParser, ParsedMail } from "mailparser";
 import { v4 as uuidv4 } from "uuid";
 import { createHash } from "crypto";
+import { trackSender, SenderRecord } from "./sender-tracking";
 
 // Initialize Powertools
 const logger = new Logger({ serviceName: "mail-sentinel" });
@@ -203,6 +204,36 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
       },
     };
 
+    // Track sender statistics in DynamoDB
+    let senderRecord: SenderRecord | null = null;
+    let isNewSender = false;
+    let isHighVolume = false;
+
+    if (fromAddresses.length > 0) {
+      try {
+        const trackingResult = await trackSender(fromAddresses[0], receivedAt);
+        senderRecord = trackingResult.record;
+        isNewSender = trackingResult.isNewSender;
+        isHighVolume = trackingResult.isHighVolume;
+
+        // Add metrics for sender tracking
+        metrics.addMetric("SenderTracked", MetricUnit.Count, 1);
+        if (isNewSender) {
+          metrics.addMetric("NewSenderDetected", MetricUnit.Count, 1);
+        }
+        if (isHighVolume) {
+          metrics.addMetric("HighVolumeSender", MetricUnit.Count, 1);
+        }
+      } catch (error) {
+        logger.error("Failed to track sender", {
+          senderEmail: fromAddresses[0],
+          error: error instanceof Error ? error.message : "Unknown error",
+        });
+        // Don't fail the entire process if sender tracking fails
+        metrics.addMetric("SenderTrackingErrors", MetricUnit.Count, 1);
+      }
+    }
+
     // Log the structured email message
     logger.info("📧 Parsed Email Message", {
       emailMessage: emailMessage,
@@ -219,6 +250,15 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
       bodyLength: emailMessage.metadata.body.length,
       attachmentCount: attachments.length,
       sha256: emailMessage.metadata.sha256.substring(0, 16) + "...", // Log partial hash for security
+      senderStats: senderRecord
+        ? {
+            senderId: senderRecord.senderId.substring(0, 16) + "...", // Log partial hash
+            usageCount: senderRecord.usageCount,
+            isNewSender: isNewSender,
+            isHighVolume: isHighVolume,
+            firstSeen: senderRecord.firstSeen,
+          }
+        : null,
     });
 
     // TODO: Publish to SNS
