@@ -64,7 +64,7 @@ export class MailSentinelStack extends cdk.Stack {
       autoDeleteObjects: config.autoDeleteObjects,
     });
 
-    // S3 Bucket for storing raw emails
+    // S3 Bucket for storing clean emails
     const cleanBucket = new s3.Bucket(this, "CleanBucket", {
       bucketName: `${prefix}-clean-emails-${environment}-${account}`,
       versioned: true,
@@ -108,6 +108,12 @@ export class MailSentinelStack extends cdk.Stack {
       displayName: "Email Processing Notifications",
     });
 
+    // SNS Topic for agent triggering
+    const agentTriggerTopic = new sns.Topic(this, "AgentTriggerTopic", {
+      topicName: `${prefix}-agent-trigger-${environment}`,
+      displayName: "Agent Trigger Notifications",
+    });
+
     // Lambda function for email processing
     const emailProcessorFunction = new lambdaNodejs.NodejsFunction(
       this,
@@ -120,9 +126,9 @@ export class MailSentinelStack extends cdk.Stack {
         timeout: cdk.Duration.minutes(5),
         memorySize: 512,
         environment: {
-          EMAIL_BUCKET_NAME: emailBucket.bucketName,
           CLEAN_BUCKET_NAME: cleanBucket.bucketName,
           SENDER_TABLE_NAME: senderTable.tableName,
+          AGENT_TRIGGER_TOPIC_ARN: agentTriggerTopic.topicArn,
           POWERTOOLS_SERVICE_NAME: "mail-sentinel",
           POWERTOOLS_LOG_LEVEL: config.logLevel,
           LOG_LEVEL: config.logLevel,
@@ -142,12 +148,13 @@ export class MailSentinelStack extends cdk.Stack {
       },
     );
 
-    // Grant permissions to Lambda
+    // Grant permissions
     emailBucket.grantRead(emailProcessorFunction);
     rawEmailBucket.grantWrite(emailProcessorFunction);
     emailQueue.grantConsumeMessages(emailProcessorFunction);
     senderTable.grantReadWriteData(emailProcessorFunction);
     emailProcessingTopic.grantPublish(emailProcessorFunction);
+    agentTriggerTopic.grantPublish(emailProcessorFunction);
     cleanBucket.grantWrite(emailProcessorFunction);
 
     // Lambda function for raw email processing (Lambda2)
@@ -182,7 +189,35 @@ export class MailSentinelStack extends cdk.Stack {
 
     // Grant permissions to Lambda2
     rawEmailBucket.grantReadWrite(rawEmailProcessorFunction);
-    emailBucket.grantRead(rawEmailProcessorFunction);
+
+    // Lambda function for agent triggering (Lambda3)
+    const agentTriggerFunction = new lambdaNodejs.NodejsFunction(
+      this,
+      "AgentTriggerFunction",
+      {
+        functionName: `${prefix}-agent-trigger-${environment}`,
+        runtime: lambda.Runtime.NODEJS_20_X,
+        entry: path.join(__dirname, "../lambda/agent-trigger.ts"),
+        handler: "handler",
+        timeout: cdk.Duration.minutes(5),
+        memorySize: 512,
+        environment: {
+          POWERTOOLS_SERVICE_NAME: "agent-trigger",
+          POWERTOOLS_LOG_LEVEL: config.logLevel,
+          LOG_LEVEL: config.logLevel,
+          ENVIRONMENT: environment,
+        },
+        bundling: {
+          externalModules: ["@aws-lambda-powertools/commons"],
+          nodeModules: [
+            "@aws-lambda-powertools/logger",
+            "@aws-lambda-powertools/tracer",
+            "@aws-lambda-powertools/metrics",
+          ],
+        },
+        deadLetterQueue: dlq,
+      },
+    );
 
     // SQS Event Source for Lambda1 (existing email processor)
     emailProcessorFunction.addEventSource(
@@ -201,6 +236,11 @@ export class MailSentinelStack extends cdk.Stack {
     // Lambda2 receives messages directly from SNS (SNS → Lambda2)
     emailProcessingTopic.addSubscription(
       new snsSubscriptions.LambdaSubscription(rawEmailProcessorFunction),
+    );
+
+    // Lambda3 (Agent Trigger) receives messages from agent trigger topic
+    agentTriggerTopic.addSubscription(
+      new snsSubscriptions.LambdaSubscription(agentTriggerFunction),
     );
 
     // S3 notification to SNS when new email arrives (S3 → SNS → Lambda1 & Lambda2)
@@ -266,6 +306,16 @@ export class MailSentinelStack extends cdk.Stack {
     new cdk.CfnOutput(this, "RawEmailProcessorFunctionName", {
       value: rawEmailProcessorFunction.functionName,
       description: "Lambda function for raw email processing",
+    });
+
+    new cdk.CfnOutput(this, "AgentTriggerTopicArn", {
+      value: agentTriggerTopic.topicArn,
+      description: "SNS Topic for agent trigger notifications",
+    });
+
+    new cdk.CfnOutput(this, "AgentTriggerFunctionName", {
+      value: agentTriggerFunction.functionName,
+      description: "Lambda function for agent triggering",
     });
 
     new cdk.CfnOutput(this, "SESRuleSetName", {

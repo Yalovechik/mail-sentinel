@@ -7,12 +7,11 @@ import {
   GetObjectCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
+import { SNSClient, PublishCommand } from "@aws-sdk/client-sns";
 import { simpleParser, ParsedMail } from "mailparser";
 import { v4 as uuidv4 } from "uuid";
 import { createHash } from "crypto";
 import { trackSender, SenderRecord, generateSenderId } from "./sender-tracking";
-
-const CLEAN_BUCKET_NAME = process.env.CLEAN_BUCKET_NAME!;
 
 // Initialize Powertools
 const logger = new Logger({ serviceName: "mail-sentinel" });
@@ -24,6 +23,11 @@ const metrics = new Metrics({
 
 // Initialize AWS SDK clients
 const s3Client = tracer.captureAWSv3Client(new S3Client({}));
+const snsClient = tracer.captureAWSv3Client(new SNSClient({}));
+
+// Environment variables
+const AGENT_TRIGGER_TOPIC_ARN = process.env.AGENT_TRIGGER_TOPIC_ARN!;
+const CLEAN_BUCKET_NAME = process.env.CLEAN_BUCKET_NAME!;
 
 interface EmailMessage {
   messageId: string;
@@ -310,8 +314,44 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
         : null,
     });
 
-    // TODO: Publish to SNS
-    // await publishToSNS(emailMessage);
+    // Publish to Agent Trigger SNS Topic
+    try {
+      const agentTriggerMessage = {
+        ...emailMessage,
+        senderStats: senderRecord
+          ? {
+              senderId: senderRecord.senderId.substring(0, 16) + "...",
+              usageCount: senderRecord.usageCount,
+              isNewSender: isNewSender,
+              isHighVolume: isHighVolume,
+              firstSeen: senderRecord.firstSeen,
+            }
+          : null,
+        processedAt: new Date().toISOString(),
+      };
+
+      await snsClient.send(
+        new PublishCommand({
+          TopicArn: AGENT_TRIGGER_TOPIC_ARN,
+          Message: JSON.stringify(agentTriggerMessage),
+          Subject: `Email processed: ${emailMessage.metadata.subject}`,
+        }),
+      );
+
+      logger.info("Agent trigger message sent", {
+        messageId: emailMessage.messageId,
+        topicArn: AGENT_TRIGGER_TOPIC_ARN,
+      });
+
+      metrics.addMetric("AgentTriggerMessagesSent", MetricUnit.Count, 1);
+    } catch (snsError) {
+      logger.error("Failed to send agent trigger message", {
+        error: snsError instanceof Error ? snsError.message : "Unknown error",
+        messageId: emailMessage.messageId,
+      });
+      // Don't fail the entire process if SNS publishing fails
+      metrics.addMetric("AgentTriggerMessageErrors", MetricUnit.Count, 1);
+    }
   } catch (error) {
     logger.error("Error processing S3 object", {
       error: error instanceof Error ? error.message : "Unknown error",
