@@ -41,13 +41,13 @@ export const handler = async (
   // Set correlation ID in logger persistent keys
   logger.appendKeys({ correlationId: context.awsRequestId });
 
-  logger.info("Processing SNS event for raw email storage", {
+  logger.info("Raw email processor function invoked", {
     recordCount: event.Records.length,
   });
 
   // Add custom metric
   metrics.addMetric(
-    "RawEmailProcessingRequests",
+    "RawEmailProcessorInvocations",
     MetricUnit.Count,
     event.Records.length,
   );
@@ -62,7 +62,7 @@ export const handler = async (
 
 const processRawEmailRecord = async (record: any): Promise<void> => {
   try {
-    logger.info("Processing SNS record for raw email", {
+    logger.info("Processing raw email record", {
       messageId: record.Sns.MessageId,
     });
 
@@ -77,10 +77,10 @@ const processRawEmailRecord = async (record: any): Promise<void> => {
     }
 
     for (const s3Record of s3Event.Records) {
-      await processS3RecordForRawEmail(s3Record);
+      await processS3Record(s3Record);
     }
 
-    metrics.addMetric("RawEmailsProcessedSuccessfully", MetricUnit.Count, 1);
+    metrics.addMetric("RawEmailsProcessed", MetricUnit.Count, 1);
   } catch (error) {
     logger.error("Error processing raw email record", {
       error: error instanceof Error ? error.message : "Unknown error",
@@ -88,92 +88,81 @@ const processRawEmailRecord = async (record: any): Promise<void> => {
     });
 
     metrics.addMetric("RawEmailProcessingErrors", MetricUnit.Count, 1);
-    throw error; // Re-throw to trigger DLQ
+    throw error;
   }
 };
 
-const processS3RecordForRawEmail = async (
-  s3Record: S3EventRecord,
-): Promise<void> => {
-  const sourceBucketName = s3Record.s3.bucket.name;
-  const sourceObjectKey = decodeURIComponent(
+const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
+  const sourceBucket = s3Record.s3.bucket.name;
+  const sourceKey = decodeURIComponent(
     s3Record.s3.object.key.replace(/\+/g, " "),
   );
 
   logger.info("Processing raw email from S3", {
-    sourceBucket: sourceBucketName,
-    sourceKey: sourceObjectKey,
+    sourceBucket,
+    sourceKey,
   });
 
   try {
     // Get email content from source S3 bucket
     const getObjectCommand = new GetObjectCommand({
-      Bucket: sourceBucketName,
-      Key: sourceObjectKey,
+      Bucket: sourceBucket,
+      Key: sourceKey,
     });
 
     const response = await s3Client.send(getObjectCommand);
 
     if (!response.Body) {
       logger.warn("Empty email body", {
-        bucket: sourceBucketName,
-        key: sourceObjectKey,
+        bucket: sourceBucket,
+        key: sourceKey,
       });
       return;
     }
 
     // Convert stream to buffer
-    const emailContent = await response.Body.transformToByteArray();
-    const emailBuffer = Buffer.from(emailContent);
+    const emailBuffer = await response.Body.transformToByteArray();
+    const emailContent = Buffer.from(emailBuffer);
 
-    // Generate messageId for organized storage
-    const messageId = uuidv4();
-
-    // Create organized path: emails/raw/yyyy/mm/dd/{messageId}.eml
+    // Generate organized path: emails/raw/yyyy/mm/dd/{messageId}.eml
     const now = new Date();
     const year = now.getFullYear();
     const month = String(now.getMonth() + 1).padStart(2, "0");
     const day = String(now.getDate()).padStart(2, "0");
+    const messageId = uuidv4();
 
     const rawEmailKey = `emails/raw/${year}/${month}/${day}/${messageId}.eml`;
 
     // Store raw email in organized structure
-    const putObjectCommand = new PutObjectCommand({
-      Bucket: RAW_EMAIL_BUCKET_NAME,
-      Key: rawEmailKey,
-      Body: emailBuffer,
-      ContentType: "message/rfc822",
-      Metadata: {
-        originalBucket: sourceBucketName,
-        originalKey: sourceObjectKey,
-        processedAt: now.toISOString(),
-        messageId: messageId,
-      },
-    });
-
-    await s3Client.send(putObjectCommand);
+    await s3Client.send(
+      new PutObjectCommand({
+        Bucket: RAW_EMAIL_BUCKET_NAME,
+        Key: rawEmailKey,
+        Body: emailContent,
+        ContentType: "message/rfc822",
+        Metadata: {
+          originalBucket: sourceBucket,
+          originalKey: sourceKey,
+          processedAt: now.toISOString(),
+        },
+      }),
+    );
 
     logger.info("Raw email stored successfully", {
-      messageId: messageId,
-      sourceBucket: sourceBucketName,
-      sourceKey: sourceObjectKey,
+      sourceBucket,
+      sourceKey,
       rawEmailBucket: RAW_EMAIL_BUCKET_NAME,
-      rawEmailKey: rawEmailKey,
-      size: emailBuffer.length,
+      rawEmailKey,
+      messageId,
+      size: emailContent.length,
     });
 
-    // Add metrics
     metrics.addMetric("RawEmailsStored", MetricUnit.Count, 1);
-    metrics.addMetric(
-      "RawEmailSizeBytes",
-      MetricUnit.Bytes,
-      emailBuffer.length,
-    );
   } catch (error) {
     logger.error("Error processing raw email S3 object", {
       error: error instanceof Error ? error.message : "Unknown error",
-      sourceBucket: sourceBucketName,
-      sourceKey: sourceObjectKey,
+      sourceBucket,
+      sourceKey,
     });
     throw error;
   }

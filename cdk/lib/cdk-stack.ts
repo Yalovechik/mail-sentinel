@@ -139,7 +139,7 @@ export class MailSentinelStack extends cdk.Stack {
       {
         functionName: `${prefix}-mail-sentinel-email-processor-${environment}`,
         runtime: lambda.Runtime.NODEJS_20_X,
-        entry: path.join(__dirname, "../lambda/email-processor.ts"),
+        entry: path.join(__dirname, "../lambda/email-processor/index.ts"),
         handler: "handler",
         timeout: cdk.Duration.minutes(5),
         memorySize: 512,
@@ -215,7 +215,7 @@ export class MailSentinelStack extends cdk.Stack {
       {
         functionName: `${prefix}-raw-email-processor-${environment}`,
         runtime: lambda.Runtime.NODEJS_20_X,
-        entry: path.join(__dirname, "../lambda/raw-email-processor.ts"),
+        entry: path.join(__dirname, "../lambda/raw-email-processor/index.ts"),
         handler: "handler",
         timeout: cdk.Duration.minutes(5),
         memorySize: 512,
@@ -248,7 +248,7 @@ export class MailSentinelStack extends cdk.Stack {
       {
         functionName: `${prefix}-agent-trigger-${environment}`,
         runtime: lambda.Runtime.NODEJS_20_X,
-        entry: path.join(__dirname, "../lambda/agent-trigger.ts"),
+        entry: path.join(__dirname, "../lambda/agent-trigger/index.ts"),
         handler: "handler",
         timeout: cdk.Duration.minutes(5),
         memorySize: 512,
@@ -303,7 +303,7 @@ export class MailSentinelStack extends cdk.Stack {
       {
         functionName: `${prefix}-result-formatter-${environment}`,
         runtime: lambda.Runtime.NODEJS_20_X,
-        entry: path.join(__dirname, "../lambda/result-formatter.ts"),
+        entry: path.join(__dirname, "../lambda/result-formatter/index.ts"),
         handler: "handler",
         timeout: cdk.Duration.minutes(2),
         memorySize: 256,

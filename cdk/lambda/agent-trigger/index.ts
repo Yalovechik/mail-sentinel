@@ -77,6 +77,9 @@ const processAgentTriggerRecord = async (record: any): Promise<void> => {
       email_body: emailProcessingResult.metadata?.body || "",
       subject: emailProcessingResult.metadata?.subject || "",
       sender: emailProcessingResult.metadata?.from || "",
+      attachments: emailProcessingResult.metadata?.attachments || [],
+      sender_stats: emailProcessingResult.senderStats || null,
+      received_at: emailProcessingResult.metadata?.receivedAt || "",
     };
 
     // Generate a unique session ID (must be 33+ characters)
@@ -109,6 +112,9 @@ const processAgentTriggerRecord = async (record: any): Promise<void> => {
       responseLength: agentResponse.length,
       emailMessageId: emailProcessingResult.messageId,
     });
+
+    console.log("🤖 Agent Response:");
+    console.log(agentResponse);
 
     // Publish agent response to SNS topic
     try {

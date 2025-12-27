@@ -11,7 +11,11 @@ import { SNSClient, PublishCommand } from "@aws-sdk/client-sns";
 import { simpleParser, ParsedMail } from "mailparser";
 import { v4 as uuidv4 } from "uuid";
 import { createHash } from "crypto";
-import { trackSender, SenderRecord, generateSenderId } from "./sender-tracking";
+import {
+  trackSender,
+  SenderRecord,
+  generateSenderId,
+} from "./sender-tracking.js";
 
 // Initialize Powertools
 const logger = new Logger({ serviceName: "mail-sentinel" });
