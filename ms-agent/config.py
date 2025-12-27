@@ -66,7 +66,7 @@ AGENT_CONFIG = {
 ML_PHISHING_CONFIG = {
     "endpoint_name": "phishing-detector-dev",
     "region_name": "us-east-1",
-    "aws_profile": "llabsandbox",  # Optional: your AWS profile
+    "aws_profile": "",  # Optional: your AWS profile
     "max_retries": 3,
     "test_email": {
         "subject": "Urgent: Please update payment information",
