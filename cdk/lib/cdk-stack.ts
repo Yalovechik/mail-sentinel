@@ -17,6 +17,7 @@ import {
   getCurrentEnvironment,
 } from "../config/environment";
 import { SqsEventSource } from "aws-cdk-lib/aws-lambda-event-sources";
+import { StrandsAgents } from "./agent-core";
 
 export class MailSentinelStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -132,6 +133,13 @@ export class MailSentinelStack extends cdk.Stack {
       new snsSubscriptions.EmailSubscription(emailSubscription),
     );
 
+    // Create the Strands Agents construct
+    const strandsAgents = new StrandsAgents(this, "StrandsAgents", {
+      agentName: "ms-agent",
+      networkMode: "PUBLIC",
+      forceRebuild: false, // Set to true to force rebuild even with same code
+    });
+
     // Lambda function for email processing
     const emailProcessorFunction = new lambdaNodejs.NodejsFunction(
       this,
@@ -153,6 +161,8 @@ export class MailSentinelStack extends cdk.Stack {
           POWERTOOLS_LOG_LEVEL: config.logLevel,
           LOG_LEVEL: config.logLevel,
           ENVIRONMENT: environment,
+          CLASSIFICATION_AGENT_RUNTIME_ARN:
+            strandsAgents.agentRuntime.attrAgentRuntimeArn,
         },
         bundling: {
           externalModules: ["@aws-lambda-powertools/commons", "@aws-sdk/*"],
@@ -176,6 +186,18 @@ export class MailSentinelStack extends cdk.Stack {
     emailProcessingTopic.grantPublish(emailProcessorFunction);
     agentTriggerTopic.grantPublish(emailProcessorFunction);
     cleanBucket.grantWrite(emailProcessorFunction);
+
+    // Grant permissions to invoke the classification agent
+    emailProcessorFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["bedrock-agentcore:InvokeAgentRuntime"],
+        resources: [
+          strandsAgents.agentRuntime.attrAgentRuntimeArn,
+          `${strandsAgents.agentRuntime.attrAgentRuntimeArn}/*`,
+        ],
+      }),
+    );
 
     // Lambda function for raw email processing (Lambda2)
     const rawEmailProcessorFunction = new lambdaNodejs.NodejsFunction(
@@ -355,79 +377,6 @@ export class MailSentinelStack extends cdk.Stack {
           objectKeyPrefix: "emails/",
         }),
       ],
-    });
-
-    // Outputs
-    new cdk.CfnOutput(this, "Environment", {
-      value: environment,
-      description: "Deployment environment",
-    });
-
-    new cdk.CfnOutput(this, "EmailBucketName", {
-      value: emailBucket.bucketName,
-      description: "S3 Bucket for storing emails",
-    });
-
-    new cdk.CfnOutput(this, "EmailQueueUrl", {
-      value: emailQueue.queueUrl,
-      description: "SQS Queue URL for email processing",
-    });
-
-    new cdk.CfnOutput(this, "LambdaFunctionName", {
-      value: emailProcessorFunction.functionName,
-      description: "Lambda function for email processing",
-    });
-
-    new cdk.CfnOutput(this, "SenderTableName", {
-      value: senderTable.tableName,
-      description: "DynamoDB table for sender tracking",
-    });
-
-    new cdk.CfnOutput(this, "RawEmailBucketName", {
-      value: rawEmailBucket.bucketName,
-      description: "S3 Bucket for storing raw emails",
-    });
-
-    new cdk.CfnOutput(this, "EmailProcessingTopicArn", {
-      value: emailProcessingTopic.topicArn,
-      description: "SNS Topic for email processing notifications",
-    });
-
-    new cdk.CfnOutput(this, "RawEmailProcessorFunctionName", {
-      value: rawEmailProcessorFunction.functionName,
-      description: "Lambda function for raw email processing",
-    });
-
-    new cdk.CfnOutput(this, "AgentTriggerTopicArn", {
-      value: agentTriggerTopic.topicArn,
-      description: "SNS Topic for agent trigger notifications",
-    });
-
-    new cdk.CfnOutput(this, "AgentTriggerFunctionName", {
-      value: agentTriggerFunction.functionName,
-      description: "Lambda function for agent triggering",
-    });
-
-    new cdk.CfnOutput(this, "AgentResultTopicArn", {
-      value: agentResultTopic.topicArn,
-      description: "SNS Topic for agent result notifications",
-    });
-
-    new cdk.CfnOutput(this, "FormattedResultTopicArn", {
-      value: formattedResultTopic.topicArn,
-      description: "SNS Topic for formatted result notifications",
-    });
-
-    new cdk.CfnOutput(this, "ResultFormatterFunctionName", {
-      value: resultFormatterFunction.functionName,
-      description: "Lambda function for result formatting",
-    });
-
-    new cdk.CfnOutput(this, "SESRuleSetName", {
-      value:
-        ruleSet.receiptRuleSetName ||
-        `${prefix}-mail-sentinel-rules-${environment}`,
-      description: "SES Receipt Rule Set name",
     });
 
     // Add environment tag

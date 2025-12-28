@@ -17,6 +17,11 @@ import {
   generateSenderId,
 } from "./sender-tracking.js";
 import { extractAndClassifyUrls, ClassifiedUrl } from "./email-parser.js";
+import {
+  classifyEmail,
+  EmailClassification,
+  publishClassificationMetrics,
+} from "./email-classification.js";
 
 // Initialize Powertools
 const logger = new Logger({ serviceName: "mail-sentinel" });
@@ -33,6 +38,8 @@ const snsClient = tracer.captureAWSv3Client(new SNSClient({}));
 // Environment variables
 const AGENT_TRIGGER_TOPIC_ARN = process.env.AGENT_TRIGGER_TOPIC_ARN!;
 const CLEAN_BUCKET_NAME = process.env.CLEAN_BUCKET_NAME!;
+const CLASSIFICATION_AGENT_RUNTIME_ARN =
+  process.env.CLASSIFICATION_AGENT_RUNTIME_ARN!;
 
 interface EmailMessage {
   messageId: string;
@@ -54,6 +61,7 @@ interface EmailMessage {
       contentId?: string;
     }>;
     classifiedUrls?: ClassifiedUrl[];
+    classification?: EmailClassification;
   };
 }
 
@@ -109,6 +117,7 @@ export const handler = async (
 
   // Publish metrics
   metrics.publishStoredMetrics();
+  publishClassificationMetrics();
 };
 
 const processEmailRecord = async (record: SQSRecord): Promise<void> => {
@@ -195,6 +204,12 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
     // Extract and classify URLs from the email
     const classifiedUrls = extractAndClassifyUrls(parsedEmail);
 
+    // Classify the email using the classification agent
+    const emailClassification = await classifyEmail(
+      parsedEmail,
+      CLASSIFICATION_AGENT_RUNTIME_ARN,
+    );
+
     // Generate senderId for attachment storage path
     const senderId = generateSenderId(fromAddresses[0] || "unknown");
 
@@ -265,6 +280,9 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
         }),
         ...(classifiedUrls.length > 0 && {
           classifiedUrls: classifiedUrls,
+        }),
+        ...(emailClassification && {
+          classification: emailClassification,
         }),
       },
     };
@@ -345,6 +363,14 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
       attachmentCount: attachmentsWithUrls.length,
       urlCount: classifiedUrls.length,
       sha256: emailMessage.metadata.sha256.substring(0, 16) + "...", // Log partial hash for security
+      classification: emailClassification
+        ? {
+            category: emailClassification.category,
+            confidence: emailClassification.confidence,
+            language: emailClassification.language,
+            language_confidence: emailClassification.language_confidence,
+          }
+        : null,
       senderStats: senderRecord
         ? {
             senderId: senderRecord.senderId.substring(0, 16) + "...", // Log partial hash
