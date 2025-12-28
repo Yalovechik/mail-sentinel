@@ -137,42 +137,11 @@ export class MailSentinelStack extends cdk.Stack {
       this,
       "EmailProcessor",
       {
+        description:
+          "Processes incoming emails from SES: parses content, extracts URLs, tracks sender statistics, stores attachments in S3, and triggers security analysis",
         functionName: `${prefix}-mail-sentinel-email-processor-${environment}`,
         runtime: lambda.Runtime.NODEJS_20_X,
         entry: path.join(__dirname, "../lambda/email-processor/index.ts"),
-        handler: "handler",
-        timeout: cdk.Duration.minutes(5),
-        memorySize: 512,
-        environment: {
-          CLEAN_BUCKET_NAME: cleanBucket.bucketName,
-          SENDER_TABLE_NAME: senderTable.tableName,
-          AGENT_TRIGGER_TOPIC_ARN: agentTriggerTopic.topicArn,
-          POWERTOOLS_SERVICE_NAME: "mail-sentinel",
-          POWERTOOLS_LOG_LEVEL: config.logLevel,
-          LOG_LEVEL: config.logLevel,
-          ENVIRONMENT: environment,
-        },
-        bundling: {
-          externalModules: ["@aws-lambda-powertools/commons", "@aws-sdk/*"],
-          nodeModules: [
-            "@aws-lambda-powertools/logger",
-            "@aws-lambda-powertools/tracer",
-            "@aws-lambda-powertools/metrics",
-            "mailparser",
-            "uuid",
-          ],
-        },
-        deadLetterQueue: dlq,
-      },
-    );
-    // Lambda function for email processing
-    const emailProcessorFunctionTest = new lambdaNodejs.NodejsFunction(
-      this,
-      "EmailProcessorTest",
-      {
-        functionName: `${prefix}-mail-sentinel-email-processor-${environment}-test`,
-        runtime: lambda.Runtime.NODEJS_20_X,
-        entry: path.join(__dirname, "../lambda/email-processor.ts"),
         handler: "handler",
         timeout: cdk.Duration.minutes(5),
         memorySize: 512,
@@ -213,6 +182,8 @@ export class MailSentinelStack extends cdk.Stack {
       this,
       "RawEmailProcessor",
       {
+        description:
+          "Stores raw email files in organized S3 structure (emails/raw/yyyy/mm/dd/) for archival and compliance purposes",
         functionName: `${prefix}-raw-email-processor-${environment}`,
         runtime: lambda.Runtime.NODEJS_20_X,
         entry: path.join(__dirname, "../lambda/raw-email-processor/index.ts"),
@@ -246,6 +217,8 @@ export class MailSentinelStack extends cdk.Stack {
       this,
       "AgentTriggerFunction",
       {
+        description:
+          "Invokes Bedrock Agent Core for email security analysis: formats payload with email content, URLs, and sender stats, then publishes results to SNS",
         functionName: `${prefix}-agent-trigger-${environment}`,
         runtime: lambda.Runtime.NODEJS_20_X,
         entry: path.join(__dirname, "../lambda/agent-trigger/index.ts"),
@@ -301,6 +274,8 @@ export class MailSentinelStack extends cdk.Stack {
       this,
       "ResultFormatterFunction",
       {
+        description:
+          "Formats raw agent analysis results into human-readable email notifications with risk levels, security verdicts, and detailed analysis summaries",
         functionName: `${prefix}-result-formatter-${environment}`,
         runtime: lambda.Runtime.NODEJS_20_X,
         entry: path.join(__dirname, "../lambda/result-formatter/index.ts"),

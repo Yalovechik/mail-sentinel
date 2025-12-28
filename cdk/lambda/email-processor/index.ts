@@ -16,6 +16,7 @@ import {
   SenderRecord,
   generateSenderId,
 } from "./sender-tracking.js";
+import { extractAndClassifyUrls, ClassifiedUrl } from "./email-parser.js";
 
 // Initialize Powertools
 const logger = new Logger({ serviceName: "mail-sentinel" });
@@ -52,6 +53,7 @@ interface EmailMessage {
       s3Url: string;
       contentId?: string;
     }>;
+    classifiedUrls?: ClassifiedUrl[];
   };
 }
 
@@ -190,6 +192,9 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
     // Extract body text (prefer text over html)
     const bodyText = parsedEmail.text || parsedEmail.html || "";
 
+    // Extract and classify URLs from the email
+    const classifiedUrls = extractAndClassifyUrls(parsedEmail);
+
     // Generate senderId for attachment storage path
     const senderId = generateSenderId(fromAddresses[0] || "unknown");
 
@@ -258,6 +263,9 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
         ...(attachmentsWithUrls.length > 0 && {
           attachments: attachmentsWithUrls,
         }),
+        ...(classifiedUrls.length > 0 && {
+          classifiedUrls: classifiedUrls,
+        }),
       },
     };
 
@@ -291,6 +299,35 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
       }
     }
 
+    // Add URL extraction metrics
+    if (classifiedUrls.length > 0) {
+      metrics.addMetric(
+        "UrlsExtracted",
+        MetricUnit.Count,
+        classifiedUrls.length,
+      );
+
+      const trackerUrls = classifiedUrls.filter((url) => url.isTracker);
+      if (trackerUrls.length > 0) {
+        metrics.addMetric(
+          "TrackerUrlsDetected",
+          MetricUnit.Count,
+          trackerUrls.length,
+        );
+      }
+
+      const credentialUrls = classifiedUrls.filter(
+        (url) => url.intent === "credential_input",
+      );
+      if (credentialUrls.length > 0) {
+        metrics.addMetric(
+          "CredentialInputUrlsDetected",
+          MetricUnit.Count,
+          credentialUrls.length,
+        );
+      }
+    }
+
     // Log the structured email message
     logger.info("📧 Parsed Email Message", {
       emailMessage: emailMessage,
@@ -306,6 +343,7 @@ const processS3Record = async (s3Record: S3EventRecord): Promise<void> => {
       size: emailMessage.metadata.size,
       bodyLength: emailMessage.metadata.body.length,
       attachmentCount: attachmentsWithUrls.length,
+      urlCount: classifiedUrls.length,
       sha256: emailMessage.metadata.sha256.substring(0, 16) + "...", // Log partial hash for security
       senderStats: senderRecord
         ? {
